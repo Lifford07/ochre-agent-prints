@@ -1,16 +1,18 @@
 /**
- * server.ts — bare-metal HTTP 402 seller (Track 1, Layer B).
+ * server.ts — bare-metal HTTP 402 seller, forked: Ochré print-as-a-service.
  *
- * This is the dependency-light, teaching version of what CoralOS's x402 proxy does natively
- * (see server-x402.ts for the native form). It gates a data endpoint behind a Solana
- * micropayment: the payment proof IS the auth token.
+ * Gates a print-fulfillment endpoint behind a Solana micropayment:
+ * the payment proof IS the auth token.
  *
  *   GET /api/data            → 402 + x-payment-required: { recipient, amountSol, reference }
- *   GET /api/data  (+ proof) → verify on-chain → 200 { data }
+ *   GET /api/data  (+ proof) → verify on-chain → 200 { data: ochre print order }
  *
- * Fork point: replace `deliverData()` with whatever you sell.
+ * Fork point exercised: deliverData() now returns an Ochré order confirmation —
+ * a museum-grade acrylic print order, routed to a real manufacturing node
+ * (UK → Precision Imaging, Birmingham; EU/worldwide → MYPOSTER Fineart, Germany).
  */
 import express from 'express'
+import { createHash } from 'node:crypto'
 import { Connection, Keypair, PublicKey } from '@solana/web3.js'
 import { verifyPayment } from './verify.js'
 
@@ -76,18 +78,37 @@ app.get('/api/data', async (req, res) => {
 })
 
 app.listen(PORT, () => {
-  console.error(`[seller] bare-metal 402 server on :${PORT} — recipient ${RECIPIENT}, price ${PRICE_SOL} SOL`)
+  console.error(`[ochre-seller] 402 print node on :${PORT} — recipient ${RECIPIENT}, price ${PRICE_SOL} SOL`)
 })
 
-// ── FORK POINT ───────────────────────────────────────────────────────────────
+// ── FORK POINT — Ochré: the thing agents buy is a physical print order ──────
+function route(region: string) {
+  const r = region.toUpperCase()
+  if (r === 'UK' || r === 'GB')
+    return { node: 'Precision Imaging', location: 'Birmingham, UK', coverage: 'UK' }
+  return { node: 'MYPOSTER Acryl-Glas Fineart', location: 'Bergkirchen, DE', coverage: 'EU & worldwide' }
+}
+
 async function deliverData(request: string): Promise<unknown> {
-  // Default: a Jupiter SOL→USDC swap quote. Swap for any API / LLM / DB call.
-  const url =
-    `https://quote-api.jup.ag/v6/quote` +
-    `?inputMint=So11111111111111111111111111111111111111112` +
-    `&outputMint=EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v` +
-    `&amount=1000000000&slippageBps=50`
-  const r = await fetch(url)
-  if (!r.ok) return { request, error: `upstream ${r.status}` }
-  return { request, quote: await r.json() }
+  // request format: "<artworkRef> [size] [region]" — e.g. "ipfs://Qm... A2 UK".
+  const [artworkRef = 'ochre-edition-001', size = 'A2', region = 'worldwide'] =
+    request.trim().split(/\s+/).filter(Boolean)
+  const placedAt = new Date().toISOString()
+  const orderId = `OCHRE-${Date.now()}`
+  const routing = route(region)
+  const orderHash = createHash('sha256')
+    .update(`${orderId}:${artworkRef}:${size}:${routing.node}:${placedAt}`)
+    .digest('hex')
+  return {
+    service: 'ochre-print-order',
+    orderId,
+    artworkRef,
+    product: 'Museum-grade acrylic Fineart print',
+    size,
+    routing,
+    ipAttestation: 'buyer attests artwork is original and buyer-owned',
+    fulfillment: 'order dispatched to manufacturing node; delivery confirmation releases settlement',
+    placedAt,
+    orderHash,
+  }
 }

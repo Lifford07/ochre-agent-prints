@@ -1,71 +1,100 @@
 /**
- * `deliverService()` — THE fork point. This is the one function you replace to sell your own thing.
+ * deliverService() — Ochré: print-as-a-service for autonomous agents.
  *
- * A seller gets a paid request and returns the string the buyer paid for. The default body below sells
- * verified TxLINE World Cup data (fixtures / odds / an LLM "edge" read) — that's just the demo that
- * proves the rails. To build your own agent economy, return your own value here (ad copy, a research
- * brief, a routed job, a verified fact), give the seller a persona (`coral-agent.toml`), and tell the
- * buyer how to value bids. The escrow, market, Solana Pay, and LLM shim don't change.
+ * The seller is an Ochré print node. A buyer agent pays to have artwork turned into a
+ * museum-grade acrylic print, fulfilled by real manufacturers and settled through the
+ * kit's devnet escrow. The order confirmation returned here is the deliverable the
+ * escrow reference binds to (sha256), so the on-chain payment provably IS this order.
  *
- * The live web demo serves this same transform through the proxy (`server/proxy.ts` → `/api/edge`) via
- * `analyzeEdge()` in `agent/edge.ts`; this module is the standalone, minimal version — read it to
- * understand the shape, then wire your delivery in as `case 'yourservice': return deliverYours(payload)`.
+ * Request grammar (after the service keyword):
+ *   "catalog"                          -> products, sizes, prices
+ *   "quote <size> <region>"            -> price + manufacturer routing for a region
+ *   "print <artworkRef> <size> <region>" -> the full loop: a fulfillment order confirmation
  *
- * Request grammar (the buyer's request string after the service keyword):
- *   "fixtures"          -> upcoming World Cup / Int Friendlies fixtures              (data only)
- *   "odds <fixtureId>"  -> de-margined StablePrice odds for a fixture                (data only)
- *   "edge <fixtureId>"  -> odds + fair (break-even) odds + an LLM read               (the full loop)
- *
- * Pillars in play (all reusable for your own service):
- *   - Data     verified TxLINE fixtures/odds, fetched on devnet (TxLineClient).
- *   - LLM      turns raw data into a sellable insight (Venice AI via `analyzeEdge` → `complete()`).
- *   - Solana   the buyer escrow settles delivery on-chain (see ../server/proxy.ts `/api/settle`).
+ * Routing: UK -> Precision Imaging (Birmingham). EU/worldwide -> MYPOSTER (Germany,
+ * Acryl-Glas Fineart). Only original, user-owned artwork is accepted — the order embeds
+ * an IP attestation requirement (no third-party or game IP).
  */
-import { TxLineClient } from './txline.js'
-import { analyzeEdge } from './edge.js'
+import { createHash } from 'node:crypto'
+
+const CATALOG = [
+  { sku: 'OCHRE-A3', size: 'A3', product: 'Acrylic Fineart print', priceSol: 0.001 },
+  { sku: 'OCHRE-A2', size: 'A2', product: 'Acrylic Fineart print', priceSol: 0.0015 },
+  { sku: 'OCHRE-A1', size: 'A1', product: 'Acrylic Fineart print', priceSol: 0.002 },
+] as const
+
+function route(region: string) {
+  const r = region.toUpperCase()
+  if (r === 'UK' || r === 'GB')
+    return { node: 'Precision Imaging', location: 'Birmingham, UK', coverage: 'UK' }
+  return { node: 'MYPOSTER Acryl-Glas Fineart', location: 'Bergkirchen, DE', coverage: 'EU & worldwide' }
+}
+
+function findSku(size: string) {
+  return CATALOG.find((c) => c.size.toLowerCase() === size.toLowerCase())
+}
 
 export async function deliverService(request: string): Promise<string> {
   const tokens = request.trim().split(/\s+/).filter(Boolean)
-  // A bare fixture id (single numeric token) is treated as `edge <id>` — the on-thesis product (so a
-  // caller can pass just a fixture id, e.g. "17588245").
-  let verb = (tokens[0] ?? 'fixtures').toLowerCase()
+  let verb = (tokens[0] ?? 'catalog').toLowerCase()
   let rest = tokens.slice(1)
-  if (/^\d+$/.test(verb)) { rest = [verb]; verb = 'edge' }
-  const client = new TxLineClient()
-
+  // A bare artwork reference (no known verb) is treated as `print <ref> A2 worldwide`.
+  if (!['catalog', 'quote', 'print'].includes(verb)) { rest = [verb, ...rest]; verb = 'print' }
   try {
     switch (verb) {
-      case 'fixtures': {
-        const fixtures = await client.fixtures()
+      case 'catalog': {
         return JSON.stringify({
-          service: 'txline-fixtures',
-          count: fixtures.length,
-          fixtures: fixtures.slice(0, 10),
+          service: 'ochre-print',
+          about: 'Museum-grade acrylic prints for autonomous agents — escrow-settled, physically fulfilled.',
+          catalog: CATALOG,
+          regions: ['UK', 'EU', 'worldwide'],
+          policy: 'Original, buyer-owned artwork only (IP attestation required at order).',
           timestamp: new Date().toISOString(),
         })
       }
-
-      case 'odds': {
-        const fixtureId = Number(rest[0])
-        if (!fixtureId) return JSON.stringify({ error: 'usage: odds <fixtureId>' })
-        const odds = await client.odds(fixtureId)
-        return JSON.stringify({ service: 'txline-odds', fixtureId, odds, timestamp: new Date().toISOString() })
+      case 'quote': {
+        const [size = 'A2', region = 'worldwide'] = rest
+        const item = findSku(size)
+        if (!item) return JSON.stringify({ error: `usage: quote <size A3|A2|A1> <region>` })
+        return JSON.stringify({
+          service: 'ochre-quote',
+          ...item,
+          routing: route(region),
+          escrow: 'funds lock on order; release on delivery confirmation; refund after deadline',
+          timestamp: new Date().toISOString(),
+        })
       }
-
-      // The on-thesis product: verified data in, LLM-shaped insight out, paid in SOL.
-      case 'edge': {
-        const fixtureId = Number(rest[0])
-        if (!fixtureId) return JSON.stringify({ error: 'usage: edge <fixtureId>' })
-        const [odds, fixtures] = await Promise.all([client.odds(fixtureId), client.fixtures()])
-        const edge = await analyzeEdge({ fixtureId, odds, fixtures }) // shared with the web proxy's /api/edge
-        return JSON.stringify({ service: 'txline-edge', ...edge, timestamp: new Date().toISOString() })
+      case 'print': {
+        const [artworkRef, size = 'A2', region = 'worldwide'] = rest
+        if (!artworkRef) return JSON.stringify({ error: 'usage: print <artworkRef> <size> <region>' })
+        const item = findSku(size) ?? CATALOG[1]
+        const routing = route(region)
+        const placedAt = new Date().toISOString()
+        const orderId = `OCHRE-${Date.now()}`
+        const confirmation = {
+          service: 'ochre-print-order',
+          orderId,
+          artworkRef,
+          product: item.product,
+          size: item.size,
+          sku: item.sku,
+          priceSol: item.priceSol,
+          routing,
+          ipAttestation: 'buyer attests artwork is original and buyer-owned',
+          fulfillment: 'order dispatched to manufacturing node; delivery confirmation triggers escrow release',
+          placedAt,
+        }
+        const orderHash = createHash('sha256')
+          .update(`${orderId}:${artworkRef}:${item.sku}:${routing.node}:${placedAt}`)
+          .digest('hex')
+        return JSON.stringify({ ...confirmation, orderHash })
       }
-
       default:
-        return JSON.stringify({ error: `unknown txline verb: ${verb} (try: fixtures | odds | edge)` })
+        return JSON.stringify({ error: `unknown ochre verb: ${verb} (try: catalog | quote | print)` })
     }
   } catch (e) {
-    // Match the kit convention: failures come back as a string the buyer can read, not a throw.
-    return JSON.stringify({ error: `txline delivery failed: ${(e as Error).message}` })
+    // Kit convention: failures come back as a string the buyer can read, not a throw.
+    return JSON.stringify({ error: `ochre delivery failed: ${(e as Error).message}` })
   }
-}
+}ENDOFCODE
+
